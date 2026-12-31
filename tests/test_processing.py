@@ -4330,6 +4330,305 @@ class TestStallWatchdog:
         assert state["stop"] is False
 
 
+class TestActualDurationCheck:
+    """Post-download check: search metadata may lie about duration, so the
+    downloaded audio itself is measured (same tolerance as search) and a
+    wildly-off candidate is rejected before tagging/verification."""
+
+    _CFG = {
+        "xml_metadata_enabled": False, "acoustid_enabled": False,
+        "audio_format": "mp3", "duration_tolerance": 15,
+    }
+
+    def _run(self, tmp_path, monkeypatch, *, search=None,
+             album_candidate=None, actual_durations=(), track=None,
+             duration_tolerance=None):
+        import processing
+        album_path = str(tmp_path / "album")
+        os.makedirs(album_path, exist_ok=True)
+        track = track or {
+            "title": "Song", "trackNumber": 1, "duration": 274000,
+        }
+        searched, downloaded_paths, tagged = [], [], []
+        cfg = dict(self._CFG)
+        if duration_tolerance is not None:
+            cfg["duration_tolerance"] = duration_tolerance
+
+        monkeypatch.setattr(processing, "load_config", lambda: cfg)
+        monkeypatch.setattr(
+            processing, "tag_audio_file",
+            lambda *a, **k: tagged.append(a),
+        )
+        monkeypatch.setattr(
+            processing, "match_album_track",
+            lambda *a, **k: (
+                dict(album_candidate) if album_candidate else None
+            ),
+        )
+
+        def fake_search(*a, **k):
+            searched.append(a)
+            return [dict(c) for c in (search or [])]
+
+        monkeypatch.setattr(processing, "search_youtube_candidates", fake_search)
+
+        def download(candidate, output_path, **kwargs):
+            downloaded_paths.append(output_path + ".mp3")
+            return _ok_download(candidate, output_path)
+
+        monkeypatch.setattr(processing, "download_youtube_candidate", download)
+        durations = iter(actual_durations)
+        monkeypatch.setattr(
+            processing, "_actual_audio_duration_seconds",
+            lambda path: next(durations, None),
+        )
+        state = processing._make_download_state()
+        state["tracks"] = [_state_track(track["title"], 1)]
+        ctx_kwargs = (
+            {"ytmusic_album": {"entries": [{}], "playlist_url": "p"}}
+            if album_candidate else {}
+        )
+        failed, succeeded, _, _ = processing._download_tracks(
+            [track], album_path, {"tracks": [track]},
+            _make_album_ctx(**ctx_kwargs), state,
+        )
+        return failed, succeeded, searched, downloaded_paths, tagged, album_path
+
+    def test_within_tolerance_passes_and_records_actual_duration(
+        self, tmp_path, monkeypatch,
+    ):
+        search = [{
+            "url": "https://www.youtube.com/watch?v=AAAAAAAAAAA",
+            "title": "Song", "duration": 275, "score": 0.95,
+            "artist_official": True,
+        }]
+        failed, succeeded, _, _, tagged, _ = self._run(
+            tmp_path, monkeypatch, search=search,
+            actual_durations=[280.6],
+        )
+        assert failed == []
+        assert len(succeeded) == 1
+        assert tagged  # tagging proceeded
+        rows = models.get_track_downloads_for_album(42)
+        assert rows[0]["success"] == 1
+        # Real file length (rounded), not stale search metadata (275).
+        assert rows[0]["duration_seconds"] == 281
+
+    def test_exceeding_tolerance_rejected_and_advances(
+        self, tmp_path, monkeypatch,
+    ):
+        search = [
+            {
+                "url": "https://www.youtube.com/watch?v=AAAAAAAAAAA",
+                "title": "Song (Official Video)", "duration": 275,
+                "score": 0.95, "artist_official": True,
+            },
+            {
+                "url": "https://www.youtube.com/watch?v=BBBBBBBBBBB",
+                "title": "Song", "duration": 274,
+                "score": 0.9, "artist_official": True,
+            },
+        ]
+        failed, succeeded, _, downloaded_paths, _, album_path = self._run(
+            tmp_path, monkeypatch, search=search,
+            actual_durations=[524.0, 270.0],
+        )
+        assert failed == []
+        assert len(succeeded) == 1
+        assert succeeded[0]["youtube_url"].endswith("BBBBBBBBBBB")
+        # First candidate's temp file was cleaned up, none remain.
+        assert not os.path.exists(downloaded_paths[0])
+        assert not [
+            n for n in os.listdir(album_path) if n.startswith("temp_")
+        ]
+        rows = models.get_track_downloads_for_album(42)
+        attempts = models.get_candidate_attempts(rows[0]["id"])
+        rejected = [
+            a for a in attempts
+            if a["outcome"] == CandidateOutcome.MISMATCH.value
+        ]
+        assert len(rejected) == 1
+        assert rejected[0]["youtube_url"].endswith("AAAAAAAAAAA")
+        assert "524" in rejected[0]["error_message"]
+        assert "274" in rejected[0]["error_message"]
+        assert "289" in rejected[0]["error_message"]  # 274 + 15s tolerance
+
+    def test_tight_tolerance_rejects_float_overage(
+        self, tmp_path, monkeypatch,
+    ):
+        # Tolerance 2s against a 200.0s track: 202.4s fails (float, not
+        # rounded), 201.5s passes.
+        search = [
+            {
+                "url": "https://www.youtube.com/watch?v=AAAAAAAAAAA",
+                "title": "Song", "duration": 200, "score": 0.95,
+                "artist_official": True,
+            },
+            {
+                "url": "https://www.youtube.com/watch?v=BBBBBBBBBBB",
+                "title": "Song", "duration": 200, "score": 0.9,
+                "artist_official": True,
+            },
+        ]
+        failed, succeeded, _, downloaded_paths, _, _ = self._run(
+            tmp_path, monkeypatch, search=search,
+            track={"title": "Song", "trackNumber": 1, "duration": 200000},
+            duration_tolerance=2,
+            actual_durations=[202.4, 201.5],
+        )
+        assert failed == []
+        assert len(succeeded) == 1
+        assert succeeded[0]["youtube_url"].endswith("BBBBBBBBBBB")
+        assert not os.path.exists(downloaded_paths[0])
+        rows = models.get_track_downloads_for_album(42)
+        assert rows[0]["success"] == 1
+        assert rows[0]["duration_seconds"] == 202  # round(201.5)
+        attempts = models.get_candidate_attempts(rows[0]["id"])
+        rejected = [
+            a for a in attempts
+            if a["outcome"] == CandidateOutcome.MISMATCH.value
+        ]
+        assert len(rejected) == 1
+        assert "202.4" in rejected[0]["error_message"]
+        assert "202.0" in rejected[0]["error_message"]  # 200 + 2s tolerance
+
+    def test_zero_tolerance_is_respected(self, tmp_path, monkeypatch):
+        search = [
+            {
+                "url": "https://www.youtube.com/watch?v=AAAAAAAAAAA",
+                "title": "Song", "duration": 200, "score": 0.95,
+            },
+            {
+                "url": "https://www.youtube.com/watch?v=BBBBBBBBBBB",
+                "title": "Song", "duration": 200, "score": 0.9,
+            },
+        ]
+        failed, succeeded, *_ = self._run(
+            tmp_path, monkeypatch, search=search,
+            track={"title": "Song", "trackNumber": 1, "duration": 200000},
+            duration_tolerance=0,
+            actual_durations=[200.4, 200.0],
+        )
+        assert failed == []
+        assert succeeded[0]["youtube_url"].endswith("BBBBBBBBBBB")
+
+    def test_all_rejected_by_duration_reports_fallback_reason(
+        self, tmp_path, monkeypatch,
+    ):
+        search = [{
+            "url": "https://www.youtube.com/watch?v=AAAAAAAAAAA",
+            "title": "Song (Official Video)", "duration": 275,
+            "score": 0.95, "artist_official": True,
+        }]
+        failed, succeeded, *_ = self._run(
+            tmp_path, monkeypatch, search=search,
+            actual_durations=[524.0],
+        )
+        assert succeeded == []
+        assert len(failed) == 1
+        assert "All candidates rejected by actual duration check" in (
+            failed[0]["reason"]
+        )
+
+    def test_album_playlist_duration_failure_extends_with_search(
+        self, tmp_path, monkeypatch,
+    ):
+        album_candidate = {
+            "url": "https://music.youtube.com/watch?v=AAAAAAAAAAA",
+            "title": "Song", "duration": 275, "score": 1.0,
+            "source": "ytmusic", "from_album_playlist": True,
+            "artist_official": True,
+        }
+        search = [
+            {
+                # Same video as the rejected album-playlist entry (in
+                # www form): _extend_with_search must not re-add it.
+                "url": "https://www.youtube.com/watch?v=AAAAAAAAAAA",
+                "title": "Song", "duration": 275, "score": 0.95,
+                "artist_official": True,
+            },
+            {
+                "url": "https://www.youtube.com/watch?v=BBBBBBBBBBB",
+                "title": "Song", "duration": 274, "score": 0.9,
+            },
+        ]
+        failed, succeeded, searched, downloaded_paths, _, _ = self._run(
+            tmp_path, monkeypatch, search=search,
+            album_candidate=album_candidate,
+            actual_durations=[524.0, 270.0],
+        )
+        assert failed == []
+        assert len(searched) == 1  # fell back to per-track search
+        assert succeeded[0]["youtube_url"].endswith("BBBBBBBBBBB")
+        assert not os.path.exists(downloaded_paths[0])
+        # Album video downloaded once (and rejected), never re-tried.
+        assert len(downloaded_paths) == 2
+
+    def test_missing_expected_duration_skips_check(
+        self, tmp_path, monkeypatch,
+    ):
+        search = [{
+            "url": "https://www.youtube.com/watch?v=AAAAAAAAAAA",
+            "title": "Song", "duration": 275, "score": 0.95,
+        }]
+        failed, succeeded, *_ = self._run(
+            tmp_path, monkeypatch, search=search,
+            actual_durations=[524.0],
+            track={"title": "Song", "trackNumber": 1},
+        )
+        assert failed == []
+        assert len(succeeded) == 1
+        rows = models.get_track_downloads_for_album(42)
+        assert rows[0]["duration_seconds"] == 524
+
+    def test_unreadable_actual_duration_skips_check(
+        self, tmp_path, monkeypatch,
+    ):
+        search = [{
+            "url": "https://www.youtube.com/watch?v=AAAAAAAAAAA",
+            "title": "Song", "duration": 275, "score": 0.95,
+        }]
+        failed, succeeded, *_ = self._run(
+            tmp_path, monkeypatch, search=search,
+            actual_durations=[None],
+        )
+        assert failed == []
+        assert len(succeeded) == 1
+        rows = models.get_track_downloads_for_album(42)
+        assert rows[0]["duration_seconds"] == 275  # stale metadata kept
+
+    def test_actual_duration_helper_is_safe(self, monkeypatch):
+        import processing
+        from types import SimpleNamespace
+
+        def fake_file(path):
+            return SimpleNamespace(
+                info=SimpleNamespace(length=12.5),
+            )
+
+        monkeypatch.setattr(processing.mutagen, "File", fake_file)
+        assert processing._actual_audio_duration_seconds("x.mp3") == 12.5
+
+        monkeypatch.setattr(
+            processing.mutagen, "File", lambda path: None,
+        )
+        assert processing._actual_audio_duration_seconds("x.mp3") is None
+
+        def boom(path):
+            raise ValueError("bad audio")
+
+        monkeypatch.setattr(processing.mutagen, "File", boom)
+        assert processing._actual_audio_duration_seconds("x.mp3") is None
+
+        monkeypatch.setattr(
+            processing.mutagen, "File",
+            lambda path: SimpleNamespace(
+                info=SimpleNamespace(length=0),
+            ),
+        )
+        assert processing._actual_audio_duration_seconds("x.mp3") is None
+
+
 def test_outside_the_download_hours_holds_automatic_downloads(monkeypatch):
     import processing
 

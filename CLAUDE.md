@@ -33,6 +33,7 @@ the `--demo` preview running. Real run / Docker / env vars: `docs/agents/ops.md`
 | `explore.py`, `explore_routes.py` | `/explore` catalog over ytmusicapi + Lidarr mapping, artist imports |
 | `youtube_import.py`, `external_playlists.py`, `manual_download.py` | `/import` playlists (YouTube/Spotify/Deezer/Apple/ListenBrainz), watched playlists, manual/retry downloads |
 | `download_client.py` | Newznab indexer + SABnzbd emulation so Lidarr can grab through the app |
+| `direct_api.py` | Direct mode: Lidarr-free album downloads (`/api/direct/*`) for external clients |
 | `vpn.py` | gluetun proxy for YouTube traffic + IP rotation |
 | `scheduler.py`, `queue_eta.py` | Periodic auto-download, queue time-left estimate |
 | `config.py`, `auth.py`, `notifications.py` | Config load/save/validation, optional login, Telegram/Discord/Ntfy/Apprise |

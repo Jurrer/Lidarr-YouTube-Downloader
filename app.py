@@ -32,6 +32,7 @@ ytdlp_update.activate()
 
 import auth
 import db
+import direct_api
 import download_client
 import models
 from config import (
@@ -114,6 +115,7 @@ except Exception:
 
 app = Flask(__name__)
 app.register_blueprint(download_client.bp)
+app.register_blueprint(direct_api.bp)
 app.register_blueprint(youtube_import.bp)
 app.register_blueprint(explore_routes.bp)
 app.register_blueprint(manual_download.bp)

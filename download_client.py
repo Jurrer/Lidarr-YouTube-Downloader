@@ -152,6 +152,31 @@ def register_grab(album_id, name, category):
     return nzo_id
 
 
+def get_job(nzo_id):
+    """Return a thread-safe copy of the job for ``nzo_id``, or None."""
+    if not nzo_id:
+        return None
+    with _lock:
+        job = _jobs.get(nzo_id)
+        return dict(job) if job else None
+
+
+def get_job_progress(job):
+    """Completion percentage (0-100) for a job dict from ``get_job()``."""
+    if not job:
+        return 0
+    status = job.get("status")
+    if status == _STATUS_COMPLETED:
+        return 100
+    if status == _STATUS_DOWNLOADING:
+        try:
+            pct = int(_album_percentage(job.get("album_id")))
+        except Exception:
+            return 0
+        return max(0, min(100, pct))
+    return 0
+
+
 def is_client_album(album_id):
     """True if this album was grabbed by Lidarr and is still active."""
     with _lock:
@@ -304,14 +329,39 @@ def _stop_running_download(album_id):
             state["stop"] = True
 
 
+def _download_bases():
+    """Configured download bases (realpaths), matching direct_api.py."""
+    candidates = [DOWNLOAD_DIR, os.getenv("DOWNLOAD_PATH", "")]
+    try:
+        candidates.append(load_config().get("download_path", ""))
+    except Exception:
+        logger.debug("Failed to load config in _safe_rmtree", exc_info=True)
+    bases = []
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            real = os.path.realpath(str(candidate))
+        except (OSError, ValueError):
+            continue
+        if real and real != os.sep and real not in bases:
+            bases.append(real)
+    return bases
+
+
 def _safe_rmtree(path):
     try:
         real = os.path.realpath(path)
-        base = os.path.realpath(DOWNLOAD_DIR) if DOWNLOAD_DIR else ""
-        if base and real.startswith(base + os.sep):
-            shutil.rmtree(real, ignore_errors=True)
-    except OSError:
+    except (OSError, ValueError):
         logger.warning("Failed to remove %s", path, exc_info=True)
+        return
+    for base in _download_bases():
+        if real.startswith(base + os.sep):
+            try:
+                shutil.rmtree(real, ignore_errors=True)
+            except (OSError, ValueError):
+                logger.warning("Failed to remove %s", path, exc_info=True)
+            return
 
 
 def restore_jobs():
@@ -472,6 +522,25 @@ def _check_apikey(cfg=None):
     # instead of a clean auth failure.
     return hmac.compare_digest(
         provided.encode("utf-8", "surrogatepass"),
+        key.encode("utf-8", "surrogatepass"),
+    )
+
+
+def check_direct_apikey(cfg=None):
+    """True if the direct-mode request carries the configured API key.
+
+    The ``X-Api-Key`` header wins over the ``apikey`` value; the comparison
+    is constant-time on UTF-8 bytes (see ``_check_apikey`` for why bytes).
+    Reuses ``download_client_api_key`` so one key covers both surfaces.
+    """
+    key = _configured_key(cfg)
+    if not key:
+        return False
+    provided = request.headers.get("X-Api-Key") or request.values.get(
+        "apikey", "",
+    ) or ""
+    return hmac.compare_digest(
+        str(provided).encode("utf-8", "surrogatepass"),
         key.encode("utf-8", "surrogatepass"),
     )
 

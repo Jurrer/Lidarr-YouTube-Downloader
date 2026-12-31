@@ -74,6 +74,7 @@ ALLOWED_CONFIG_KEYS = {
     "track_retry_backoff", "max_track_retries", "sync_partial_albums",
     "download_client_enabled", "download_client_api_key",
     "download_client_category", "download_client_concurrent_albums",
+    "direct_mode_enabled",
     "yt_po_token", "audio_normalize", "yt_pot_provider_url",
     "playlist_to_library", "manual_to_library", "queue_paused",
     "vpn_proxy_url", "gluetun_control_url", "gluetun_api_key",
@@ -151,7 +152,8 @@ BOOL_CONFIG_KEYS = frozenset({
     "telegram_enabled", "xml_metadata_enabled", "yt_force_ipv4",
     "audio_normalize", "save_lyrics", "apply_replaygain", "discord_enabled",
     "ntfy_enabled", "acoustid_enabled", "lidarr_rename_after_import",
-    "save_cover_art_file", "download_client_enabled", "playlist_to_library",
+    "save_cover_art_file", "download_client_enabled", "direct_mode_enabled",
+    "playlist_to_library",
     "manual_to_library", "queue_paused", "apprise_enabled", "vpn_rotate_on_block",
     "dedupe_cross_album", "sync_partial_albums",
 })
@@ -609,6 +611,7 @@ def _env_config():
         "download_client_enabled": _env_bool(
             "DOWNLOAD_CLIENT_ENABLED", False
         ),
+        "direct_mode_enabled": _env_bool("DIRECT_MODE_ENABLED", False),
         "download_client_api_key": os.getenv("DOWNLOAD_CLIENT_API_KEY", ""),
         "download_client_category": os.getenv(
             "DOWNLOAD_CLIENT_CATEGORY", "music"

@@ -13,6 +13,7 @@ from downloader import (
     _title_similarity,
     download_track_youtube,
     download_youtube_candidate,
+    effective_duration_tolerance,
     find_album_on_ytmusic,
     get_effective_forbidden_words,
     list_video_formats,
@@ -44,6 +45,19 @@ def test_looks_like_music_video():
     assert not _looks_like_music_video("Artist - Song (Official Audio)")
     assert not _looks_like_music_video("Artist - Song")
     assert not _looks_like_music_video("")
+
+
+def test_effective_duration_tolerance_strictly_returns_configured():
+    # Official-artist candidates no longer widen the configured window.
+    assert effective_duration_tolerance(10) == 10
+    assert effective_duration_tolerance(10, artist_official=True) == 10
+    assert effective_duration_tolerance(20, artist_official=True) == 20
+    assert effective_duration_tolerance(15) == 15
+    assert effective_duration_tolerance(15, artist_official=True) == 15
+    assert effective_duration_tolerance(2, artist_official=True) == 2
+    assert effective_duration_tolerance(2) == 2
+    assert effective_duration_tolerance(0, artist_official=True) == 0
+    assert effective_duration_tolerance(2.5, artist_official=True) == 2.5
 
 
 def test_build_common_opts_po_token():
@@ -2523,6 +2537,39 @@ class TestUnicodeFolding:
 
     @patch("downloader.yt_dlp.YoutubeDL")
     @patch("downloader.load_config")
+    def test_search_rejects_official_candidate_outside_tight_tolerance(
+        self, mock_config, mock_ydl_class,
+    ):
+        # Tolerance 2s: the official Topic entry 20s long is rejected
+        # at search time (no 30s official-artist widening); the entry
+        # 1s long survives.
+        mock_config.return_value = {
+            "forbidden_words": [], "duration_tolerance": 2,
+            "yt_player_client": "android",
+        }
+        mock_ydl_class.side_effect = _search_ydl([
+            {
+                "title": "Artist - Song (Official Audio)",
+                "url": "https://music.youtube.com/watch?v=ooooooooooo",
+                "duration": 220,
+                "channel": "Artist - Topic",
+            },
+            {
+                "title": "Artist - Song (Official Audio)",
+                "url": "https://music.youtube.com/watch?v=ppppppppppp",
+                "duration": 201,
+                "channel": "Artist - Topic",
+            },
+        ])
+        candidates = search_youtube_candidates(
+            "Artist Song official audio", "Song", 200000,
+        )
+        assert [c["url"] for c in candidates] == [
+            "https://music.youtube.com/watch?v=ppppppppppp"
+        ]
+
+    @patch("downloader.yt_dlp.YoutubeDL")
+    @patch("downloader.load_config")
     def test_accents_are_folded(self, mock_config, mock_ydl_class):
         mock_config.return_value = _SEARCH_CFG
         mock_ydl_class.side_effect = _search_ydl([{
@@ -3029,6 +3076,31 @@ class TestAlbumTrackMatching:
         entries = self._entries(("Song", 200))
         assert match_album_track(entries, "Song", 200000)["matched_by"] == "title"
 
+    def test_title_match_respects_tight_duration_tolerance(self):
+        # 220s is 20s off a 200s track: rejected at tolerance 2, even
+        # though album-playlist tracks used to get a hardcoded 30s gate.
+        entries = self._entries(("Song", 220))
+        assert match_album_track(
+            entries, "Song", 200000, duration_tolerance=2,
+        ) is None
+        entries = self._entries(("Song", 201))
+        cand = match_album_track(
+            entries, "Song", 200000, duration_tolerance=2,
+        )
+        assert cand and cand["duration"] == 201
+
+    def test_positional_fallback_respects_duration_tolerance(self):
+        entries = self._entries(("One", 163), ("Two", 210))
+        assert match_album_track(
+            entries, "[untitled]", 200000, position=2, total_tracks=2,
+            duration_tolerance=2,
+        ) is None
+        cand = match_album_track(
+            entries, "[untitled]", 210000, position=2, total_tracks=2,
+            duration_tolerance=2,
+        )
+        assert cand and cand["matched_by"] == "position"
+
 
 class TestAlbumFromYtmusicHint:
     def test_builds_entries_from_the_hinted_album(self, monkeypatch):
@@ -3208,6 +3280,7 @@ class TestUnverifiedDurationCandidates:
         })
         assert set(candidates[0]) == {
             "url", "title", "duration", "channel", "score", "source",
+            "artist_official",
         }
 
     def test_a_flat_result_that_has_a_duration_needs_no_lookup(self):

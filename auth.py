@@ -32,7 +32,9 @@ PUBLIC_PATHS = frozenset({
     "/login", "/api/auth/login", "/manifest.webmanifest", "/sw.js",
     "/favicon.ico", "/health", "/api/health",
 })
-PUBLIC_PREFIXES = ("/static/", "/api/newznab/", "/api/sabnzbd/")
+PUBLIC_PREFIXES = (
+    "/static/", "/api/newznab/", "/api/sabnzbd/", "/api/direct/",
+)
 FIRST_RUN_PATHS = frozenset({"/api/auth/setup"})
 
 

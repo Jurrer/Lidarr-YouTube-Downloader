@@ -29,6 +29,11 @@ class CandidateOutcome(str, Enum):
     REJECTED_LOW_SCORE = "rejected_low_score"
 
 
+# Direct-mode (Lidarr-free) album ids live in a disjoint high positive
+# range so they can never collide with real Lidarr album ids (positive,
+# small) or YouTube playlist imports (negative). See direct_api.py.
+DIRECT_ALBUM_ID_BASE = 1_000_000_000
+
 QUEUE_STATUS_QUEUED = "queued"
 QUEUE_STATUS_DOWNLOADING = "downloading"
 QUEUE_STATUSES = {QUEUE_STATUS_QUEUED, QUEUE_STATUS_DOWNLOADING}
@@ -1362,11 +1367,17 @@ def upsert_missing_albums_batch(albums, run_id):
 
 
 def prune_missing_albums(run_id):
-    """Delete cached albums not seen in the given sync run. Returns count."""
+    """Delete cached albums not seen in the given sync run. Returns count.
+
+    Direct-mode albums (``album_id >= DIRECT_ALBUM_ID_BASE``) are never
+    pruned: they are seeded by the direct API with ``sync_run_id = 0`` and
+    a Lidarr sync must not delete them out from under an active job.
+    """
     conn = db.get_db()
     cur = conn.execute(
-        "DELETE FROM missing_albums_cache WHERE sync_run_id != ?",
-        (int(run_id),),
+        "DELETE FROM missing_albums_cache WHERE sync_run_id != ?"
+        " AND album_id < ?",
+        (int(run_id), DIRECT_ALBUM_ID_BASE),
     )
     conn.commit()
     return cur.rowcount
@@ -1386,7 +1397,9 @@ def get_cached_missing_albums():
     conn = db.get_db()
     rows = conn.execute(
         "SELECT raw_json, missing_track_count FROM missing_albums_cache"
-        " ORDER BY release_date DESC, album_id DESC"
+        " WHERE album_id < ?"
+        " ORDER BY release_date DESC, album_id DESC",
+        (DIRECT_ALBUM_ID_BASE,),
     ).fetchall()
     out = []
     for row in rows:
@@ -1411,7 +1424,9 @@ def get_cached_missing_albums_summary():
         " release_date, track_count, missing_track_count, cover_url"
         " FROM missing_albums_cache"
         " WHERE album_id NOT IN (SELECT album_id FROM excluded_albums)"
-        " ORDER BY release_date DESC, album_id DESC"
+        " AND album_id < ?"
+        " ORDER BY release_date DESC, album_id DESC",
+        (DIRECT_ALBUM_ID_BASE,),
     ).fetchall()
     return [
         {
@@ -1474,6 +1489,8 @@ def count_cached_missing_albums():
     row = conn.execute(
         "SELECT COUNT(*) FROM missing_albums_cache"
         " WHERE album_id NOT IN (SELECT album_id FROM excluded_albums)"
+        " AND album_id < ?",
+        (DIRECT_ALBUM_ID_BASE,),
     ).fetchone()
     return row[0] if row else 0
 
@@ -1593,6 +1610,8 @@ def get_cached_album_index():
         " track_count, cover_url"
         " FROM missing_albums_cache"
         " WHERE album_id NOT IN (SELECT album_id FROM excluded_albums)"
+        " AND album_id < ?",
+        (DIRECT_ALBUM_ID_BASE,),
     ).fetchall()
     _album_index_rows = [dict(row) for row in rows]
     _album_index_key = key
@@ -1614,6 +1633,27 @@ def get_cached_album(album_id):
         (int(album_id),),
     ).fetchone()
     return dict(row) if row else None
+
+
+def get_cached_album_raw(album_id):
+    """Return the parsed ``raw_json`` album dict for one id, or None.
+
+    Used by direct mode, whose albums only ever exist in this cache (there
+    is no Lidarr to ask for ``album/<id>``).
+    """
+    conn = db.get_db()
+    row = conn.execute(
+        "SELECT raw_json FROM missing_albums_cache WHERE album_id = ?",
+        (int(album_id),),
+    ).fetchone()
+    if row is None or row["raw_json"] is None:
+        return None
+    try:
+        album = json.loads(row["raw_json"])
+    except (ValueError, TypeError):
+        logger.warning("Corrupt cached album JSON for album %s", album_id)
+        return None
+    return album if isinstance(album, dict) else None
 
 
 def set_album_source_hint(album_id, playlist_id, browse_id="", source="explore"):

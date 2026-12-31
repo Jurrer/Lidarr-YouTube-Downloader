@@ -30,6 +30,33 @@ from config import DEFAULT_FORBIDDEN_WORDS, load_config
 logger = logging.getLogger(__name__)
 
 
+def effective_duration_tolerance(duration_tolerance, *, artist_official=False):
+    """Duration tolerance (seconds) for a candidate.
+
+    Returns the configured ``duration_tolerance`` strictly, for every
+    candidate: official-artist candidates (including official
+    album-playlist tracks) get no wider window. ``artist_official`` is
+    accepted for call-site compatibility but intentionally ignored.
+    Shared by search-time candidate filtering, album-playlist matching,
+    and the post-download actual-duration check in ``processing`` so
+    all three apply exactly the same rule.
+    """
+    return duration_tolerance
+
+
+def _resolve_duration_tolerance(duration_tolerance=None):
+    """Tolerance as a float; configured value when not given explicitly."""
+    if duration_tolerance is not None:
+        try:
+            return float(duration_tolerance)
+        except (TypeError, ValueError):
+            return 15.0
+    try:
+        return float(load_config().get("duration_tolerance", 15))
+    except Exception:
+        return 15.0
+
+
 def get_ytdlp_version():
     """Return the installed yt-dlp version string."""
     try:
@@ -1205,11 +1232,15 @@ def _album_entry_candidate(entry, matched_by="title"):
         "score": 1.0,
         "source": "ytmusic",
         "from_album_playlist": True,
+        "artist_official": True,
         "matched_by": matched_by,
     }
 
 
-def _positional_album_entry(album_entries, expected_sec, position, total_tracks):
+def _positional_album_entry(
+    album_entries, expected_sec, position, total_tracks,
+    duration_tolerance=None,
+):
     try:
         position = int(position or 0)
         total_tracks = int(total_tracks or 0)
@@ -1221,19 +1252,26 @@ def _positional_album_entry(album_entries, expected_sec, position, total_tracks)
     duration = entry.get("duration")
     if not entry.get("url") or not duration:
         return None
-    if abs(float(duration) - expected_sec) > max(5.0, expected_sec * 0.05):
+    tolerance = effective_duration_tolerance(
+        _resolve_duration_tolerance(duration_tolerance),
+        artist_official=True,
+    )
+    if abs(float(duration) - expected_sec) > tolerance:
         return None
     return entry
 
 
 def match_album_track(
     album_entries, track_title, expected_duration_ms=None,
-    position=None, total_tracks=None,
+    position=None, total_tracks=None, duration_tolerance=None,
 ):
     """Find the YT Music album entry that best matches a track.
 
     Returns a candidate dict ready for download_youtube_candidate(), or
-    None if no entry passes the similarity gate.
+    None if no entry passes the similarity gate. Entries whose duration
+    is outside ``expected ± duration_tolerance`` (the configured
+    tolerance when ``duration_tolerance`` is not given) are rejected —
+    album-playlist tracks get no wider window than search candidates.
     """
     if not album_entries:
         return None
@@ -1243,6 +1281,11 @@ def match_album_track(
             expected_sec = float(expected_duration_ms) / 1000.0
         except (TypeError, ValueError):
             expected_sec = None
+
+    tolerance = effective_duration_tolerance(
+        _resolve_duration_tolerance(duration_tolerance),
+        artist_official=True,
+    )
 
     track_norm = _normalize_yt_title(track_title)
     track_lower = _normalize_dashes(track_title).lower().strip()
@@ -1272,11 +1315,10 @@ def match_album_track(
         ddiff = None
         if expected_sec and e.get("duration"):
             ddiff = abs(e["duration"] - expected_sec)
-            # Album versions can differ from singles; 30s is a generous gate.
-            if ddiff > 30:
+            if ddiff > tolerance:
                 continue
 
-        key = (sim, -(ddiff if ddiff is not None else 30.0))
+        key = (sim, -(ddiff if ddiff is not None else tolerance))
         if best_key is None or key > best_key:
             best_key = key
             best = e
@@ -1285,6 +1327,7 @@ def match_album_track(
         return _album_entry_candidate(best)
     positional = _positional_album_entry(
         album_entries, expected_sec, position, total_tracks,
+        duration_tolerance=tolerance,
     )
     if positional:
         return _album_entry_candidate(positional, matched_by="position")
@@ -1524,11 +1567,9 @@ def search_youtube_candidates(
                 return None
 
         duration_known = bool(duration) and duration > 0
-        effective_tolerance = duration_tolerance
-        if artist_official:
-            effective_tolerance = max(
-                duration_tolerance, duration_tolerance * 2, 30
-            )
+        effective_tolerance = effective_duration_tolerance(
+            duration_tolerance, artist_official=artist_official,
+        )
         if expected_duration_sec and duration_known:
             min_dur = max(
                 0, expected_duration_sec - effective_tolerance
@@ -1667,6 +1708,7 @@ def search_youtube_candidates(
             "score": total_score,
             "source": kind,
             "provisional": provisional,
+            "artist_official": artist_official,
         }
 
     def _has_good():

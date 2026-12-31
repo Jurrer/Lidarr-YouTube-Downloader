@@ -15,6 +15,8 @@ import threading
 import time
 import uuid
 
+import mutagen
+
 import dedupe
 import logutil
 import models
@@ -27,6 +29,7 @@ from models import CandidateOutcome
 from downloader import (
     _extract_video_id,
     download_youtube_candidate,
+    effective_duration_tolerance,
     album_from_ytmusic_hint,
     find_album_on_ytmusic,
     match_album_track,
@@ -665,16 +668,54 @@ def process_album_download(
     run_start = time.time()
 
     try:
-        album = lidarr_request(f"album/{album_id}")
-        if "error" in album:
-            logger.error(
-                f"Error fetching album {album_id}: {album['error']}"
-            )
-            _log_album_error(
-                album_id, "", "",
-                f"Error fetching album from Lidarr: {album['error']}",
-            )
-            return album
+        # Direct-mode albums only exist in the local cache: never ask
+        # Lidarr for them (it has no such album id).
+        is_direct_id = (
+            isinstance(album_id, int)
+            and album_id >= models.DIRECT_ALBUM_ID_BASE
+        )
+        if is_direct_id:
+            album = models.get_cached_album_raw(album_id)
+            if not album:
+                logger.error(
+                    "Direct album %s not found in cache", album_id,
+                )
+                _log_album_error(
+                    album_id, "", "",
+                    f"Direct album {album_id} not found in cache",
+                )
+                return {
+                    "error": f"Direct album {album_id} not found in cache"
+                }
+        else:
+            album = lidarr_request(f"album/{album_id}")
+            if isinstance(album, dict) and "error" in album:
+                # With direct mode on and Lidarr unavailable/unconfigured,
+                # a cached (direct-seeded) album is still downloadable.
+                cached = None
+                if load_config().get("direct_mode_enabled"):
+                    cached = models.get_cached_album_raw(album_id)
+                # Only a direct album may be used as the fallback: never
+                # silently run a stale non-direct Lidarr album on a
+                # transient Lidarr error.
+                if cached and (
+                    (
+                        isinstance(album_id, int)
+                        and album_id >= models.DIRECT_ALBUM_ID_BASE
+                    )
+                    or cached.get("_direct")
+                ):
+                    album = cached
+                else:
+                    logger.error(
+                        f"Error fetching album {album_id}: {album['error']}"
+                    )
+                    _log_album_error(
+                        album_id, "", "",
+                        f"Error fetching album from Lidarr: {album['error']}",
+                    )
+                    return album
+        is_direct = bool(is_direct_id or album.get("_direct"))
 
         logutil.section(
             logger,
@@ -702,7 +743,7 @@ def process_album_download(
             }
 
         tracks = album.get("tracks", [])
-        if not tracks:
+        if not tracks and not is_direct:
             tracks_res = lidarr_request(f"track?albumId={album_id}")
             if isinstance(tracks_res, dict) and "error" in tracks_res:
                 logger.warning(
@@ -718,7 +759,8 @@ def process_album_download(
                 album_id,
             )
             tracks = get_itunes_tracks(
-                album["artist"]["artistName"], album["title"]
+                (album.get("artist") or {}).get("artistName", ""),
+                album.get("title", ""),
             )
 
         if not tracks:
@@ -728,7 +770,7 @@ def process_album_download(
             )
             _log_album_error(
                 album_id, album.get("title", ""),
-                album["artist"].get("artistName", ""),
+                (album.get("artist") or {}).get("artistName", ""),
                 "No tracklist available (Lidarr and iTunes returned no tracks)",
             )
             return {"error": "No tracklist available for this album."}
@@ -774,12 +816,23 @@ def process_album_download(
         sanitized_artist = artist_folder_name(album["artist"])
         sanitized_album = sanitize_filename(album_title)
 
-        artist_path = os.path.join(DOWNLOAD_DIR, sanitized_artist)
         if release_year:
             album_folder_name = f"{sanitized_album} ({release_year})"
         else:
             album_folder_name = sanitized_album
-        album_path = os.path.join(artist_path, album_folder_name)
+        if is_direct:
+            # Isolated per-direct-album storage so distinct editions /
+            # album ids never collide on a shared Artist/Album path and
+            # delete_files only removes that direct job's folder.
+            artist_path = os.path.join(
+                DOWNLOAD_DIR, "_direct", str(album_id),
+            )
+            album_path = os.path.join(
+                DOWNLOAD_DIR, "_direct", str(album_id), album_folder_name,
+            )
+        else:
+            artist_path = os.path.join(DOWNLOAD_DIR, sanitized_artist)
+            album_path = os.path.join(artist_path, album_folder_name)
 
         cfg = load_config()
         deferred = (
@@ -814,7 +867,7 @@ def process_album_download(
                     album_id, album_title, artist_name,
                     cfg.get("lidarr_path", ""), album_path, sanitized_artist,
                 )
-            if not client_grab:
+            if not client_grab and not is_direct:
                 lidarr_request_with_retry(
                     "command",
                     data={"name": "RefreshArtist", "artistId": artist_id},
@@ -891,7 +944,15 @@ def process_album_download(
                 artist_name, album_title,
             )),
         ]
-        if state.get("cover_url"):
+        if is_direct and state.get("cover_url"):
+            # Exact resolved MusicBrainz edition cover first for direct.
+            cover_sources.insert(0, (
+                "Direct release cover URL",
+                lambda: get_artwork_from_url(
+                    state["cover_url"],
+                ),
+            ))
+        elif state.get("cover_url"):
             cover_sources.append((
                 "Lidarr cover URL",
                 lambda: get_artwork_from_url(
@@ -927,7 +988,8 @@ def process_album_download(
 
         if cover_data and cfg.get("save_cover_art_file", True):
             _write_cover_art(
-                cover_data, album_path, cfg.get("lidarr_path", "") or "",
+                cover_data, album_path,
+                "" if is_direct else (cfg.get("lidarr_path", "") or ""),
                 sanitized_artist, album_folder_name,
             )
         cover_url = state.get("cover_url", "")
@@ -1057,7 +1119,7 @@ def process_album_download(
         if result is not None:
             return result
 
-        if succeeded_tracks:
+        if succeeded_tracks and artist_id and not is_direct:
             _tag_artist_quietly(artist_id)
 
         # Lidarr-grabbed albums: leave files in the download folder and
@@ -1082,7 +1144,8 @@ def process_album_download(
             }
 
         config = load_config()
-        lidarr_path = config.get("lidarr_path", "")
+        # Direct albums never copy into (or create folders in) lidarr_path.
+        lidarr_path = "" if is_direct else config.get("lidarr_path", "")
         import_path, lidarr_album_path, copy_succeeded = _copy_to_lidarr(
             lidarr_path, album_path, sanitized_artist,
             album_folder_name,
@@ -1112,12 +1175,13 @@ def process_album_download(
                 cover_url=state.get("cover_url", ""),
             )
 
-        lidarr_request_with_retry(
-            "command",
-            data={"name": "RefreshArtist", "artistId": artist_id},
-        )
+        if not is_direct:
+            lidarr_request_with_retry(
+                "command",
+                data={"name": "RefreshArtist", "artistId": artist_id},
+            )
 
-        if config.get("lidarr_rename_after_import", False):
+        if not is_direct and config.get("lidarr_rename_after_import", False):
             logger.info(
                 "   Triggering Lidarr RenameFiles for albumId=%s", album_id
             )
@@ -1699,6 +1763,24 @@ def _download_candidate_threaded(
     return dl_result, actual_file
 
 
+def _actual_audio_duration_seconds(actual_file):
+    """Actual audio length (seconds) of a downloaded file, or ``None``.
+
+    Search metadata can lie about a video's duration, so the post-download
+    check trusts the file itself. Missing/unreadable/non-positive lengths
+    return ``None`` and skip the check gracefully.
+    """
+    try:
+        audio = mutagen.File(actual_file)
+        length = getattr(getattr(audio, "info", None), "length", None)
+        if length is None:
+            return None
+        length = float(length)
+    except Exception:
+        return None
+    return length if length > 0 else None
+
+
 def _build_candidate_attempt(
     candidate, outcome, expected_recording_id,
     fp_data=None, error_message="",
@@ -2009,12 +2091,19 @@ def _download_tracks(
             album_position, album_total = _album_position(
                 track, album.get("tracks"),
             )
+            try:
+                album_tolerance = float(
+                    load_config().get("duration_tolerance", 15),
+                )
+            except (TypeError, ValueError, AttributeError):
+                album_tolerance = 15
             album_candidate = match_album_track(
                 ytm_album.get("entries", []),
                 track_title,
                 track_duration_ms,
                 position=album_position,
                 total_tracks=album_total,
+                duration_tolerance=album_tolerance,
             )
             banned_ids = {
                 _extract_video_id(u) or u for u in banned_url_set
@@ -2150,6 +2239,7 @@ def _download_tracks(
         best_unverified_candidate = None
         accepted = False
         any_downloaded = False
+        any_duration_rejected = False
         any_low_score_skipped = False
         candidate_attempts_buf = []
 
@@ -2232,6 +2322,68 @@ def _download_tracks(
                     break
                 continue
             dl_result, actual_file = dl_out
+
+            # Post-download actual-duration check: search metadata can lie
+            # (e.g. an official music video credited with the song-length
+            # duration), so verify the downloaded audio itself before
+            # tagging/verifying. Same tolerance rule as candidate filtering.
+            actual_duration = _actual_audio_duration_seconds(actual_file)
+            if actual_duration is not None and actual_duration > 0:
+                dl_result["duration_seconds"] = int(
+                    round(actual_duration),
+                )
+                expected_sec = None
+                try:
+                    if track_duration_ms:
+                        expected_sec = float(track_duration_ms) / 1000.0
+                        if expected_sec <= 0:
+                            expected_sec = None
+                except (TypeError, ValueError):
+                    expected_sec = None
+                if expected_sec is not None:
+                    try:
+                        configured_tolerance = float(
+                            cfg_loop.get("duration_tolerance", 15),
+                        )
+                    except (TypeError, ValueError):
+                        configured_tolerance = 15
+                    eff_tol = effective_duration_tolerance(
+                        configured_tolerance,
+                        artist_official=bool(
+                            candidate.get("artist_official")
+                            or candidate.get("from_official_album")
+                        ),
+                    )
+                    if abs(actual_duration - expected_sec) > eff_tol:
+                        min_dur = max(0.0, expected_sec - eff_tol)
+                        max_dur = expected_sec + eff_tol
+                        error_message = (
+                            f"actual duration {actual_duration:.1f}s"
+                            f" outside allowed range"
+                            f" [{min_dur:.1f}s - {max_dur:.1f}s]"
+                            f" (expected {expected_sec:.1f}s"
+                            f" ± {eff_tol:.1f}s tolerance)"
+                        )
+                        logger.warning(
+                            "   Rejected '%s' for '%s': %s",
+                            candidate.get("title", ""), track_title,
+                            error_message,
+                        )
+                        attempt = _build_candidate_attempt(
+                            candidate,
+                            CandidateOutcome.MISMATCH,
+                            expected_recording_id,
+                            error_message=error_message,
+                        )
+                        attempt["duration_seconds"] = int(
+                            round(actual_duration),
+                        )
+                        candidate_attempts_buf.append(attempt)
+                        _cleanup_temp_files(attempt_temp)
+                        any_duration_rejected = True
+                        track_state["youtube_url"] = ""
+                        track_state["youtube_title"] = ""
+                        continue
 
             any_downloaded = True
             track_state["status"] = "tagging"
@@ -2602,6 +2754,11 @@ def _download_tracks(
                     f"No candidate met min_match_score={min_match_score:.2f}"
                     f" ({no_verify_reason};"
                     f" tried {len(candidates)} candidates)"
+                )
+            elif any_duration_rejected and not any_downloaded:
+                fail_reason = (
+                    "All candidates rejected by actual duration check"
+                    f" (tried {len(candidates)} candidates)"
                 )
             elif not any_downloaded:
                 fail_reason = (
