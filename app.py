@@ -1483,13 +1483,33 @@ def _queue_items():
 
 @app.route("/api/download/queue/<int:album_id>/tracks")
 def api_queue_tracks(album_id):
-    tracks = lidarr_request(f"track?albumId={album_id}")
-    if isinstance(tracks, dict) and "error" in tracks:
-        tracks = []
-    if not tracks:
-        album = manual_download._get_album_cached(album_id)
-        if "error" not in album:
-            artist = album.get("artist", {}).get("artistName", "")
+    # Direct-mode albums only exist in the local cache (no Lidarr backend),
+    # so serve their cached tracks -- with their real hasFile flags --
+    # without asking Lidarr at all (iTunes only if the cache has none).
+    try:
+        cached = models.get_cached_album_raw(album_id)
+    except Exception:
+        logger.debug(
+            "Could not read cached album %s for its track list",
+            album_id, exc_info=True,
+        )
+        cached = None
+    album = cached if isinstance(cached, dict) else {}
+    cached_tracks = album.get("tracks")
+    if not isinstance(cached_tracks, list):
+        cached_tracks = []
+    is_direct = bool(
+        album.get("_direct") or album_id >= models.DIRECT_ALBUM_ID_BASE
+    )
+    if is_direct:
+        tracks = cached_tracks
+        if not tracks:
+            artist_obj = album.get("artist")
+            artist = (
+                artist_obj.get("artistName", "")
+                if isinstance(artist_obj, dict)
+                else ""
+            )
             title = album.get("title", "")
             if artist and title:
                 logger.debug(
@@ -1500,6 +1520,26 @@ def api_queue_tracks(album_id):
                     title,
                 )
                 tracks = get_itunes_tracks(artist, title)
+    else:
+        tracks = lidarr_request(f"track?albumId={album_id}")
+        if isinstance(tracks, dict) and "error" in tracks:
+            tracks = []
+        if not tracks and cached_tracks:
+            tracks = cached_tracks
+        if not tracks:
+            album = manual_download._get_album_cached(album_id)
+            if "error" not in album:
+                artist = album.get("artist", {}).get("artistName", "")
+                title = album.get("title", "")
+                if artist and title:
+                    logger.debug(
+                        "Lidarr tracks unavailable for album %d,"
+                        " falling back to iTunes: %s - %s",
+                        album_id,
+                        artist,
+                        title,
+                    )
+                    tracks = get_itunes_tracks(artist, title)
     try:
         deferred = _compute_deferred_tracks(album_id, tracks)
     except Exception:

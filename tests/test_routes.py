@@ -1016,6 +1016,133 @@ class TestQueueTracksRoute:
         data = resp.get_json()
         assert data == []
 
+    @patch("manual_download._get_album_cached")
+    @patch("app.get_itunes_tracks")
+    @patch("app.lidarr_request")
+    @patch("app.models.get_cached_album_raw")
+    def test_direct_mode_tracks_come_from_cache(
+        self, mock_cached, mock_lidarr, mock_itunes, mock_album, client
+    ):
+        mock_cached.return_value = {
+            "_direct": True,
+            "tracks": [
+                {"title": "Cached 1", "trackNumber": 1, "hasFile": True,
+                 "foreignRecordingId": "r1"},
+                {"title": "Cached 2", "trackNumber": 2, "hasFile": False},
+            ],
+        }
+        resp = client.get("/api/download/queue/1000000042/tracks")
+        assert resp.status_code == 200
+        data = resp.get_json()
+        assert [t["title"] for t in data] == ["Cached 1", "Cached 2"]
+        assert [t["track_number"] for t in data] == [1, 2]
+        assert data[0]["has_file"] is True
+        assert data[1]["has_file"] is False
+        assert data[0]["foreign_recording_id"] == "r1"
+        mock_cached.assert_called_once_with(1000000042)
+        mock_lidarr.assert_not_called()
+        mock_album.assert_not_called()
+        mock_itunes.assert_not_called()
+
+    @patch("manual_download._get_album_cached")
+    @patch("app.get_itunes_tracks")
+    @patch("app.lidarr_request")
+    @patch("app.models.get_cached_album_raw")
+    def test_direct_mode_empty_cached_tracks_fall_back_to_itunes(
+        self, mock_cached, mock_lidarr, mock_itunes, mock_album, client
+    ):
+        import models
+
+        mock_cached.return_value = {
+            "_direct": True,
+            "title": "Album",
+            "artist": {"artistName": "Artist"},
+            "tracks": [],
+        }
+        mock_itunes.return_value = [
+            {"title": "iTunes Track", "trackNumber": 1, "hasFile": False,
+             "foreignRecordingId": "r9"},
+        ]
+        album_id = models.DIRECT_ALBUM_ID_BASE + 42
+        resp = client.get(f"/api/download/queue/{album_id}/tracks")
+        assert resp.status_code == 200
+        data = resp.get_json()
+        assert [t["title"] for t in data] == ["iTunes Track"]
+        assert data[0]["track_number"] == 1
+        assert data[0]["foreign_recording_id"] == "r9"
+        mock_cached.assert_called_once_with(album_id)
+        mock_lidarr.assert_not_called()
+        mock_album.assert_not_called()
+        mock_itunes.assert_called_once_with("Artist", "Album")
+
+    @patch("manual_download._get_album_cached")
+    @patch("app.get_itunes_tracks")
+    @patch("app.lidarr_request")
+    @patch("app.models.get_cached_album_raw")
+    def test_direct_mode_missing_from_cache_returns_empty(
+        self, mock_cached, mock_lidarr, mock_itunes, mock_album, client
+    ):
+        import models
+
+        mock_cached.return_value = None
+        album_id = models.DIRECT_ALBUM_ID_BASE + 42
+        resp = client.get(f"/api/download/queue/{album_id}/tracks")
+        assert resp.status_code == 200
+        assert resp.get_json() == []
+        mock_cached.assert_called_once_with(album_id)
+        mock_lidarr.assert_not_called()
+        mock_album.assert_not_called()
+        mock_itunes.assert_not_called()
+
+    @patch("app.get_itunes_tracks")
+    @patch("app.lidarr_request")
+    @patch("app.models.get_cached_album_raw")
+    def test_no_cached_album_still_uses_lidarr(
+        self, mock_cached, mock_lidarr, mock_itunes, client
+    ):
+        mock_cached.return_value = None
+        mock_lidarr.return_value = [
+            {"title": "Lidarr Track", "trackNumber": 1, "hasFile": False},
+        ]
+        data = client.get("/api/download/queue/123/tracks").get_json()
+        assert [t["title"] for t in data] == ["Lidarr Track"]
+        mock_lidarr.assert_called_once()
+        mock_itunes.assert_not_called()
+
+    @patch("app.get_itunes_tracks")
+    @patch("app.lidarr_request")
+    @patch("app.models.get_cached_album_raw")
+    @patch("manual_download._get_album_cached")
+    def test_non_direct_cached_without_tracks_falls_back_to_itunes(
+        self, mock_album, mock_cached, mock_lidarr, mock_itunes, client
+    ):
+        mock_cached.return_value = {"title": "Album"}  # no cached tracks
+        mock_lidarr.return_value = []
+        mock_album.return_value = {
+            "title": "Album", "artist": {"artistName": "Artist"},
+        }
+        mock_itunes.return_value = [{"title": "iTunes Track", "trackNumber": 1}]
+        data = client.get("/api/download/queue/123/tracks").get_json()
+        assert [t["title"] for t in data] == ["iTunes Track"]
+        mock_itunes.assert_called_once_with("Artist", "Album")
+
+    @patch("app.get_itunes_tracks")
+    @patch("app.lidarr_request")
+    @patch("app.models.get_cached_album_raw")
+    def test_cached_tracks_used_when_lidarr_empty(
+        self, mock_cached, mock_lidarr, mock_itunes, client
+    ):
+        mock_cached.return_value = {
+            "tracks": [
+                {"title": "Cached", "trackNumber": 1, "hasFile": True},
+            ],
+        }
+        mock_lidarr.return_value = {"error": "not found"}
+        data = client.get("/api/download/queue/123/tracks").get_json()
+        assert [t["title"] for t in data] == ["Cached"]
+        assert data[0]["has_file"] is True
+        mock_itunes.assert_not_called()
+
 
 class TestQueueTrackCount:
     """Queue endpoint includes track_count."""
