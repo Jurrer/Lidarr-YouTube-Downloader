@@ -66,7 +66,8 @@ ALLOWED_CONFIG_KEYS = {
     "discord_enabled", "discord_webhook_url", "discord_log_types",
     "ntfy_enabled", "ntfy_url", "ntfy_topic", "ntfy_token", "ntfy_priority",
     "ntfy_log_types",
-    "acoustid_enabled", "acoustid_api_key", "acoustid_accept_score",
+    "acoustid_enabled", "acoustid_api_key", "acoustid_user_key",
+    "acoustid_accept_score",
     "min_match_score", "audio_format", "audio_quality", "ytdlp_format",
     "lidarr_rename_after_import", "save_cover_art_file",
     "scheduler_retry_after_hours",
@@ -173,7 +174,7 @@ _WATCH_PLAYLIST_RE = re.compile(
 # is left out on purpose: /api/download-client/info shows it for Lidarr.
 SECRET_CONFIG_KEYS = (
     "telegram_bot_token", "discord_webhook_url", "ntfy_token",
-    "acoustid_api_key", "yt_po_token", "apprise_urls",
+    "acoustid_api_key", "acoustid_user_key", "yt_po_token", "apprise_urls",
     "spotify_client_secret", "vpn_proxy_url", "gluetun_api_key",
 )
 SECRET_MASK = "********"
@@ -585,6 +586,7 @@ def _env_config():
         ],
         "acoustid_enabled": _env_bool("ACOUSTID_ENABLED", True),
         "acoustid_api_key": os.getenv("ACOUSTID_API_KEY", ""),
+        "acoustid_user_key": os.getenv("ACOUSTID_USER_KEY", ""),
         "acoustid_accept_score": _parse_unit_float(
             os.getenv("ACOUSTID_ACCEPT_SCORE", "0.98"),
             "acoustid_accept_score", 0.98,

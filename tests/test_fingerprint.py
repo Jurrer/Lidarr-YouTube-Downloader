@@ -473,3 +473,31 @@ class TestInvalidKeyIsPerKey:
         assert calls == ["bad-key"]
         assert fingerprint._lookup_acoustid("good-key", 200, "fp") == []
         assert calls == ["bad-key", "good-key"]
+
+    def test_user_key_is_sent_and_code_21_retries_when_key_added(self, monkeypatch):
+        import fingerprint
+        monkeypatch.setattr("fingerprint._throttle", lambda: None)
+        monkeypatch.setattr("fingerprint._api_key_invalid", None)
+        calls = []
+
+        def _post(url, data=None, **kw):
+            calls.append(dict(data))
+            if not data.get("user"):
+                return _Resp({
+                    "status": "error",
+                    "error": {"code": 21, "message": 'missing required parameter "user"'},
+                }, status=400)
+            return _Resp({"status": "ok", "results": []})
+
+        monkeypatch.setattr("fingerprint.requests.post", _post)
+        assert fingerprint._lookup_acoustid("app-key", 200, "fp") is None
+        # Repeated call with the same (app_key, "") stays suppressed.
+        assert fingerprint._lookup_acoustid("app-key", 200, "fp") is None
+        assert len(calls) == 1
+        # Supplying user_key retries and includes the user parameter.
+        assert fingerprint._lookup_acoustid(
+            "app-key", 200, "fp", user_key="user-key",
+        ) == []
+        assert len(calls) == 2
+        assert calls[1]["user"] == "user-key"
+        assert calls[1]["client"] == "app-key"

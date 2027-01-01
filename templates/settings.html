@@ -1084,8 +1084,11 @@
                             <p class="ui-group-title">AcoustID</p>
                             <div class="ui-group">
                                 {{ switch_row('acoustidBtn', 'AcoustID fingerprinting', 'Listen to each download and check it is the right recording. Needs the free API key below.', 'fingerprint', 'info', '/api/acoustid/toggle', 'acoustid_enabled') }}
-                                {% call stack_row('acoustidApiKey', 'AcoustID API key', 'Get a free key at <a href="https://acoustid.org/new-application" target="_blank" rel="noopener">acoustid.org</a>.', 'key', 'gray') %}
+                                {% call stack_row('acoustidApiKey', 'AcoustID API key', 'Application key from <a href="https://acoustid.org/new-application" target="_blank" rel="noopener">acoustid.org/new-application</a>.', 'key', 'gray') %}
                                 <input type="text" class="ui-input t-mono" id="acoustidApiKey" placeholder="Enter AcoustID API key" autocomplete="off" spellcheck="false" aria-describedby="acoustidApiKey-desc">
+                                {% endcall %}
+                                {% call stack_row('acoustidUserKey', 'AcoustID user API key', 'Personal user key from <a href="https://acoustid.org/api-key" target="_blank" rel="noopener">acoustid.org/api-key</a> (required for lookups since Jan 2027).', 'user', 'gray') %}
+                                <input type="password" class="ui-input t-mono" id="acoustidUserKey" placeholder="Enter AcoustID user API key" autocomplete="off" spellcheck="false" aria-describedby="acoustidUserKey-desc">
                                 {% endcall %}
                             </div>
                         </div>
@@ -1764,6 +1767,7 @@ SABnzbd client   → URL Base:  /api/sabnzbd/</pre>
             setSwitch('xmlMetadataBtn', conf.xml_metadata_enabled !== false);
             setSwitch('acoustidBtn', conf.acoustid_enabled !== false);
             setSecret('acoustidApiKey', conf.acoustid_api_key);
+            setSecret('acoustidUserKey', conf.acoustid_user_key);
             setSwitch('lidarrRenameBtn', conf.lidarr_rename_after_import === true);
             setSwitch('coverArtBtn', conf.save_cover_art_file !== false);
             setSwitch('downloadClientBtn', conf.download_client_enabled === true);
@@ -1851,6 +1855,7 @@ SABnzbd client   → URL Base:  /api/sabnzbd/</pre>
                 yt_max_sleep_interval: parseInt($('ytMaxSleepInterval').value, 10) || 0,
                 yt_cookies_file: ($('ytCookiesFile').value || '').trim(),
                 acoustid_api_key: $('acoustidApiKey').value,
+                acoustid_user_key: ($('acoustidUserKey').value || '').trim(),
                 download_client_api_key: ($('downloadClientApiKey').value || '').trim(),
                 download_client_category: ($('downloadClientCategory').value || 'music').trim(),
                 download_client_concurrent_albums: parseInt($('downloadClientConcurrentAlbums').value) || 1

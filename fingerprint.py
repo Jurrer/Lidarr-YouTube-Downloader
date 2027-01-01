@@ -70,9 +70,10 @@ def _throttle():
         _last_request_time = time.monotonic()
 
 
-def _lookup_acoustid(api_key, duration, fingerprint):
+def _lookup_acoustid(api_key, duration, fingerprint, user_key=""):
     global _api_key_invalid
-    if _api_key_invalid is not None and _api_key_invalid == api_key:
+    cache_key = (api_key, user_key)
+    if _api_key_invalid is not None and _api_key_invalid in (api_key, cache_key):
         return None
     params = {
         "client": api_key,
@@ -80,6 +81,8 @@ def _lookup_acoustid(api_key, duration, fingerprint):
         "fingerprint": fingerprint,
         "meta": "recordings recordingmeta releasegroups",
     }
+    if user_key:
+        params["user"] = user_key
     try:
         _throttle()
         r = requests.post(
@@ -100,6 +103,15 @@ def _lookup_acoustid(api_key, duration, fingerprint):
                     "Register a key at https://acoustid.org/new-application "
                     "and set it in Settings > AcoustID API Key. "
                     "Fingerprinting disabled until the key is changed."
+                )
+            elif error.get("code") == 21:
+                _api_key_invalid = cache_key
+                logger.error(
+                    "AcoustID requires a user API key for lookups. "
+                    "Get yours at https://acoustid.org/api-key "
+                    "and set it in Settings > AcoustID user API key "
+                    "(or env ACOUSTID_USER_KEY). "
+                    "Fingerprinting disabled until the key is updated."
                 )
             else:
                 logger.warning("AcoustID API error: %s", error.get("message", "unknown"))
@@ -148,6 +160,7 @@ def _extract_best_match(results):
 def verify_fingerprint(
     filepath, expected_recording_id, acoustid_api_key, threshold=0.85,
     expected_release_group_id=None, accept_score_threshold=0.98,
+    user_key="",
 ):
     """Verify a downloaded file matches the expected MusicBrainz recording.
 
@@ -190,7 +203,12 @@ def verify_fingerprint(
         return None
 
     duration, fingerprint = fp_result
-    results = _lookup_acoustid(acoustid_api_key, duration, fingerprint)
+    if user_key:
+        results = _lookup_acoustid(
+            acoustid_api_key, duration, fingerprint, user_key=user_key,
+        )
+    else:
+        results = _lookup_acoustid(acoustid_api_key, duration, fingerprint)
     if results is None:
         return None
 
@@ -279,7 +297,7 @@ def verify_fingerprint(
     }
 
 
-def fingerprint_track(filepath, acoustid_api_key):
+def fingerprint_track(filepath, acoustid_api_key, user_key=""):
     """Fingerprint an audio file and look up its AcoustID metadata.
 
     Args:
@@ -310,7 +328,12 @@ def fingerprint_track(filepath, acoustid_api_key):
         return None
 
     duration, fingerprint = fp_result
-    results = _lookup_acoustid(acoustid_api_key, duration, fingerprint)
+    if user_key:
+        results = _lookup_acoustid(
+            acoustid_api_key, duration, fingerprint, user_key=user_key,
+        )
+    else:
+        results = _lookup_acoustid(acoustid_api_key, duration, fingerprint)
     if results is None:
         return None
 

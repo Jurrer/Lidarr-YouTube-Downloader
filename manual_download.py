@@ -934,7 +934,10 @@ def _run_manual_acoustid(config, filepath):
     acoustid_api_key = config.get("acoustid_api_key", "")
     if not config.get("acoustid_enabled") or not acoustid_api_key:
         return {}
-    fp_result = fingerprint_track(filepath, acoustid_api_key)
+    fp_result = fingerprint_track(
+        filepath, acoustid_api_key,
+        user_key=config.get("acoustid_user_key", ""),
+    )
     return fp_result or {}
 
 

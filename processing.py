@@ -2414,6 +2414,7 @@ def _download_tracks(
                     accept_score_threshold=cfg.get(
                         "acoustid_accept_score", 0.98,
                     ),
+                    user_key=cfg.get("acoustid_user_key", ""),
                 )
 
                 if vresult is None:
@@ -2568,6 +2569,7 @@ def _download_tracks(
                         track_state["status"] = "fingerprinting"
                         fp_result = fingerprint_track(
                             actual_file, api_key,
+                            user_key=cfg.get("acoustid_user_key", ""),
                         )
                         if fp_result:
                             fp_data = fp_result
