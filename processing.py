@@ -860,7 +860,7 @@ def process_album_download(
                 album_id, album_title, artist_name, tracks, deferred,
                 album_path,
             )
-            if all(t.get("hasFile") for t in tracks):
+            if all(t.get("hasFile") for t in tracks) and not is_direct:
                 models.remove_missing_album(album_id)
             elif not client_grab:
                 library_path = _import_leftover_files(

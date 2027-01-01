@@ -1120,3 +1120,328 @@ def test_post_album_oversized_payload_returns_400(client):
         },
     )
     assert resp.status_code == 400
+
+
+# --- Caller-supplied hasFile (owned tracks must not re-download) ------------
+
+
+def test_track_has_file_is_strict_boolean_only():
+    assert direct_api._track_has_file({"has_file": True}) is True
+    assert direct_api._track_has_file({"hasFile": True}) is True
+    assert direct_api._track_has_file({"has_file": "true"}) is False
+    assert direct_api._track_has_file({"has_file": "false"}) is False
+    assert direct_api._track_has_file({"has_file": 1}) is False
+    assert direct_api._track_has_file({"has_file": False}) is False
+    assert direct_api._track_has_file({}) is False
+    assert direct_api._track_has_file("One More Time") is False
+
+
+def test_synthesize_album_preserves_strict_has_file():
+    album = direct_api._synthesize_album(
+        album_id=1,
+        artist="A",
+        title="T",
+        tracks=[
+            {"title": "One", "has_file": True},
+            {"title": "Two", "hasFile": True},
+            {"title": "Three", "has_file": "true"},
+            {"title": "Four", "has_file": "false"},
+            {"title": "Five", "has_file": 1},
+            "Six",
+        ],
+    )
+    assert [t["hasFile"] for t in album["tracks"]] == [
+        True, True, False, False, False, False,
+    ]
+    assert album["statistics"] == {"trackCount": 6, "trackFileCount": 2}
+
+
+def test_album_from_release_preserves_caller_has_file_on_match():
+    album = direct_api._album_from_release(
+        _release_payload(),
+        album_id=123,
+        release_group_mbid=RELEASE_GROUP_MBID,
+        artist="Daft Punk",
+        title="Discovery",
+        caller_tracks=[
+            {
+                "title": " one   more TIME ", "has_file": True,
+                "track_number": 1, "disc_number": 1,
+            },
+            {"title": "Aerodynamic", "hasFile": True},
+            {
+                "title": "Digital Love", "has_file": True,
+                "track_number": 2, "disc_number": 2,
+            },
+            {"title": "Not On Release", "has_file": True},
+        ],
+    )
+    by_title = {t["title"]: t["hasFile"] for t in album["tracks"]}
+    assert by_title == {
+        "One More Time": True,
+        "Aerodynamic": True,
+        # Caller track number does not match the release track: no skip.
+        "Digital Love": False,
+    }
+    assert album["statistics"] == {"trackCount": 3, "trackFileCount": 2}
+
+
+def test_album_from_release_ambiguous_caller_has_file_defaults_false():
+    release = _release_payload()
+    # Two release tracks share a title: a title-only caller entry cannot
+    # tell which one is owned.
+    for medium in release["media"]:
+        for track in medium["tracks"]:
+            track["title"] = "Intro"
+    album = direct_api._album_from_release(
+        release,
+        album_id=123,
+        artist="Daft Punk",
+        title="Discovery",
+        caller_tracks=[{"title": "Intro", "has_file": True}],
+    )
+    assert [t["hasFile"] for t in album["tracks"]] == [False, False, False]
+    assert album["statistics"]["trackFileCount"] == 0
+
+    # Duplicate caller entries for one release track are ambiguous too,
+    # even when they carry disc/track numbers.
+    album = direct_api._album_from_release(
+        _release_payload(),
+        album_id=123,
+        artist="Daft Punk",
+        title="Discovery",
+        caller_tracks=[
+            {
+                "title": "One More Time", "has_file": True,
+                "track_number": 1, "disc_number": 1,
+            },
+            {
+                "title": "One More Time", "has_file": True,
+                "track_number": 1, "disc_number": 1,
+            },
+        ],
+    )
+    assert [t["hasFile"] for t in album["tracks"]] == [False, False, False]
+
+
+def test_post_album_preserves_caller_has_file(client, monkeypatch):
+    _patch_musicbrainz(monkeypatch, release=_release_payload())
+    resp = client.post(
+        "/api/direct/albums",
+        headers=_headers(),
+        json={
+            "release_mbid": RELEASE_MBID,
+            "tracks": [
+                {
+                    "title": "One More Time", "has_file": True,
+                    "track_number": 1, "disc_number": 1,
+                },
+                {
+                    "title": "Aerodynamic", "has_file": "true",
+                    "track_number": 2, "disc_number": 1,
+                },
+            ],
+        },
+    )
+    assert resp.status_code == 202, resp.get_json()
+    cached = models.get_cached_album_raw(resp.get_json()["album_id"])
+    assert [t["hasFile"] for t in cached["tracks"]] == [True, False, False]
+    assert cached["statistics"] == {"trackCount": 3, "trackFileCount": 1}
+
+
+def test_post_album_keeps_cached_release_date_on_musicbrainz_fallback(
+    client, monkeypatch,
+):
+    _seed_direct_album()
+    _patch_musicbrainz(monkeypatch, release=None)
+    resp = client.post(
+        "/api/direct/albums",
+        headers=_headers(),
+        json={
+            "release_mbid": RELEASE_MBID,
+            "artist": "Daft Punk",
+            "title": "Discovery",
+            "tracks": [
+                {"title": "One More Time", "has_file": True},
+                {"title": "Aerodynamic"},
+            ],
+        },
+    )
+    assert resp.status_code == 202, resp.get_json()
+    data = resp.get_json()
+    # The synthesized fallback album must not drop "(2001)" from the
+    # _direct folder path.
+    assert "(2001)" in data["name"]
+    cached = models.get_cached_album_raw(data["album_id"])
+    assert cached["releaseDate"] == "2001-03-12"
+    assert cached["tracks"][0]["hasFile"] is True
+    assert cached["statistics"]["trackFileCount"] == 1
+
+
+def test_filter_tracks_skips_has_file_tracks(tmp_path):
+    tracks = [
+        {
+            "title": "Owned", "trackNumber": "1", "mediumNumber": 1,
+            "absoluteTrackNumber": 1, "hasFile": True,
+        },
+        {
+            "title": "Missing", "trackNumber": "2", "mediumNumber": 1,
+            "absoluteTrackNumber": 2, "hasFile": False,
+        },
+        {
+            "title": "Also Missing", "trackNumber": "3", "mediumNumber": 1,
+            "absoluteTrackNumber": 3,
+        },
+    ]
+    result = processing._filter_tracks(tracks, False, str(tmp_path))
+    assert [t["title"] for t in result] == ["Missing", "Also Missing"]
+
+
+# --- Caller-number strictness / all-owned guards -------------------------------
+
+
+def test_malformed_caller_numbers_never_match():
+    for bad in ("1a", "1.0", True, 1.5):
+        album = direct_api._album_from_release(
+            _release_payload(),
+            album_id=123,
+            artist="Daft Punk",
+            title="Discovery",
+            caller_tracks=[{
+                "title": "One More Time", "has_file": True,
+                "track_number": bad, "disc_number": 1,
+            }],
+        )
+        assert [t["hasFile"] for t in album["tracks"]] == [
+            False, False, False,
+        ], bad
+        # Malformed disc numbers are equally non-matching.
+        album = direct_api._album_from_release(
+            _release_payload(),
+            album_id=123,
+            artist="Daft Punk",
+            title="Discovery",
+            caller_tracks=[{
+                "title": "One More Time", "has_file": True,
+                "track_number": 1, "disc_number": bad,
+            }],
+        )
+        assert album["tracks"][0]["hasFile"] is False, bad
+    assert direct_api._caller_number(
+        {"track_number": "1a"}, direct_api._TRACK_NUMBER_KEYS,
+    ) is direct_api._INVALID
+    assert direct_api._caller_number(
+        {"track_number": -1}, direct_api._TRACK_NUMBER_KEYS,
+    ) is direct_api._INVALID
+    assert direct_api._caller_number(
+        {"track_number": " 2 "}, direct_api._TRACK_NUMBER_KEYS,
+    ) == 2
+    assert direct_api._caller_number(
+        {}, direct_api._TRACK_NUMBER_KEYS,
+    ) is None
+
+
+def test_caller_number_fallback_alias_after_none_or_empty():
+    album = direct_api._album_from_release(
+        _release_payload(),
+        album_id=123,
+        artist="Daft Punk",
+        title="Discovery",
+        caller_tracks=[{
+            "title": "One More Time", "has_file": True,
+            "track_number": None, "trackNumber": 1,
+            "disc_number": "", "discNumber": 1,
+        }],
+    )
+    assert album["tracks"][0]["hasFile"] is True
+    assert direct_api._caller_number(
+        {"disc_number": None, "discNumber": "2"},
+        direct_api._DISC_NUMBER_KEYS,
+    ) == 2
+    assert direct_api._caller_number(
+        {"track_number": "", "number": 3},
+        direct_api._TRACK_NUMBER_KEYS,
+    ) == 3
+
+
+def test_post_album_all_owned_returns_400_without_side_effects(
+    client, monkeypatch,
+):
+    seeded = _seed_direct_album(has_file=False)
+    before = models.get_cached_album_raw(seeded["id"])
+    _patch_musicbrainz(monkeypatch, release=_release_payload())
+    resp = client.post(
+        "/api/direct/albums",
+        headers=_headers(),
+        json={
+            "release_mbid": RELEASE_MBID,
+            "tracks": [
+                {
+                    "title": "One More Time", "has_file": True,
+                    "track_number": 1, "disc_number": 1,
+                },
+                {
+                    "title": "Aerodynamic", "has_file": True,
+                    "track_number": 2, "disc_number": 1,
+                },
+                {
+                    "title": "Digital Love", "has_file": True,
+                    "track_number": 1, "disc_number": 2,
+                },
+            ],
+        },
+    )
+    assert resp.status_code == 400, resp.get_json()
+    assert resp.get_json() == {"error": "All tracks already have files"}
+    assert download_client._jobs == {}
+    assert models.get_queue() == []
+    assert models.get_cached_album_raw(seeded["id"]) == before
+
+
+def test_process_all_owned_direct_album_does_not_remove_cache(
+    monkeypatch, downloads,
+):
+    album = _seed_direct_album(has_file=True)
+    removed = []
+    monkeypatch.setattr(
+        models, "remove_missing_album", lambda album_id: removed.append(album_id),
+    )
+    _forbid_lidarr(monkeypatch)
+    assert processing._filter_tracks(
+        album["tracks"], False, str(downloads),
+    ) == []
+    result = processing.process_album_download(
+        album["id"], client_grab=True,
+    )
+    assert result.get("success") is True, result
+    assert removed == []
+    assert models.get_cached_album_raw(album["id"]) is not None
+
+
+def test_post_album_strips_whitespace_cached_release_date(
+    client, monkeypatch,
+):
+    seeded = _seed_direct_album()
+    conn = db.get_db()
+    conn.execute(
+        "UPDATE missing_albums_cache SET release_date = ? WHERE album_id = ?",
+        ("  2001-03-12  ", seeded["id"]),
+    )
+    conn.commit()
+    _patch_musicbrainz(monkeypatch, release=None)
+    resp = client.post(
+        "/api/direct/albums",
+        headers=_headers(),
+        json={
+            "release_mbid": RELEASE_MBID,
+            "artist": "Daft Punk",
+            "title": "Discovery",
+            "tracks": [
+                {"title": "One More Time", "has_file": True},
+                {"title": "Aerodynamic"},
+            ],
+        },
+    )
+    assert resp.status_code == 202, resp.get_json()
+    cached = models.get_cached_album_raw(seeded["id"])
+    assert cached["releaseDate"] == "2001-03-12"

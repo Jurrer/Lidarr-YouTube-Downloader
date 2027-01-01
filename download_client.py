@@ -189,6 +189,22 @@ def is_client_album(album_id):
         )
 
 
+def active_job_id_for_album(album_id):
+    """The nzo_id of this album's queued/downloading job, or None."""
+    try:
+        album_id = int(album_id)
+    except (TypeError, ValueError):
+        return None
+    with _lock:
+        nzo_id = _album_to_nzo.get(album_id)
+        if not nzo_id:
+            return None
+        job = _jobs.get(nzo_id)
+        if job and job["status"] in (_STATUS_QUEUED, _STATUS_DOWNLOADING):
+            return nzo_id
+        return None
+
+
 def has_queued_jobs():
     with _lock:
         return any(j["status"] == _STATUS_QUEUED for j in _jobs.values())

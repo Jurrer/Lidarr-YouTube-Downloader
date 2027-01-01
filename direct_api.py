@@ -199,7 +199,113 @@ def _int_or_zero(value):
         return 0
 
 
-def _build_tracks(release, album_artist_name):
+def _track_has_file(raw):
+    """Strict caller-supplied ownership: only a literal ``True`` counts."""
+    return isinstance(raw, dict) and (
+        raw.get("has_file") is True or raw.get("hasFile") is True
+    )
+
+
+def _normalize_track_title(text):
+    return " ".join(str(text or "").lower().split())
+
+
+_INVALID = object()
+
+
+def _caller_number(raw, keys):
+    """The caller's disc/track number from any known key, or None.
+
+    A present but malformed value (bool, float, ``"1a"``, ``"1.0"``, a
+    negative int) yields ``_INVALID`` rather than None, so it can never be
+    mistaken for "no number given" (a wildcard) by ``_caller_matches_built``.
+    Missing/None/empty keys fall through to the next alias key; if no key
+    is present at all, returns None.
+    """
+    for key in keys:
+        if key not in raw:
+            continue
+        val = raw.get(key)
+        if val is None or val == "":
+            continue
+        if isinstance(val, bool):
+            return _INVALID
+        if isinstance(val, int):
+            return val if val >= 0 else _INVALID
+        if isinstance(val, str):
+            stripped = val.strip()
+            if stripped.isdigit():
+                try:
+                    return int(stripped)
+                except ValueError:
+                    return _INVALID
+            return _INVALID
+        return _INVALID
+    return None
+
+
+_TRACK_NUMBER_KEYS = ("track_number", "trackNumber", "number")
+_DISC_NUMBER_KEYS = (
+    "disc_number", "discNumber", "medium_number", "mediumNumber",
+)
+
+
+def _caller_matches_built(raw, built):
+    """True when a caller track entry unambiguously describes ``built``."""
+    if not isinstance(raw, dict):
+        return False
+    title = raw.get("title") or raw.get("name") or ""
+    if _normalize_track_title(title) != _normalize_track_title(built.get("title")):
+        return False
+    disc = _caller_number(raw, _DISC_NUMBER_KEYS)
+    if disc is _INVALID:
+        return False
+    if disc is not None and disc != _int_or_zero(built.get("mediumNumber")):
+        return False
+    number = _caller_number(raw, _TRACK_NUMBER_KEYS)
+    if number is _INVALID:
+        return False
+    if number is not None and number != _int_or_zero(built.get("trackNumber")):
+        return False
+    return True
+
+
+def _match_caller_has_file(built_track, caller_tracks, all_built_tracks=None):
+    """Preserve caller ``hasFile`` only on an unambiguous match.
+
+    The caller entry must be the only one matching the built track, and
+    (when the release tracklist is known) the built track must be the only
+    release track that entry describes. A title-only caller entry therefore
+    needs exactly one release track with that title. Anything ambiguous
+    defaults to False, so a wrong track is never skipped.
+    """
+    if not caller_tracks:
+        return False
+    candidates = [
+        raw for raw in caller_tracks
+        if _caller_matches_built(raw, built_track)
+    ]
+    if len(candidates) != 1:
+        return False
+    candidate = candidates[0]
+    if all_built_tracks is not None:
+        matching = [
+            built for built in all_built_tracks
+            if _caller_matches_built(candidate, built)
+        ]
+        if len(matching) != 1:
+            return False
+    elif (
+        _caller_number(candidate, _DISC_NUMBER_KEYS) is None
+        and _caller_number(candidate, _TRACK_NUMBER_KEYS) is None
+    ):
+        # Without the release tracklist a title-only entry cannot be
+        # shown to be unambiguous.
+        return False
+    return _track_has_file(candidate)
+
+
+def _build_tracks(release, album_artist_name, caller_tracks=None):
     tracks = []
     seq = 0
     for m_idx, medium in enumerate(release.get("media") or [], start=1):
@@ -237,11 +343,17 @@ def _build_tracks(release, album_artist_name):
                 built["trackArtist"] = credit_name
                 built["artist"] = credit_name
             tracks.append(built)
+    if caller_tracks:
+        for built in tracks:
+            built["hasFile"] = _match_caller_has_file(
+                built, caller_tracks, tracks,
+            )
     return tracks
 
 
 def _album_from_release(release, *, album_id, release_group_mbid="",
-                        release_group=None, artist="", title=""):
+                        release_group=None, artist="", title="",
+                        caller_tracks=None):
     credits = release.get("artist-credit") or []
     resolved_artist = _artist_credit_name(credits) or (artist or "").strip()
     resolved_artist_mbid = _artist_credit_mbid(credits)
@@ -258,7 +370,9 @@ def _album_from_release(release, *, album_id, release_group_mbid="",
         if isinstance(raw_release_id, str) and raw_release_id.strip()
         else ""
     )
-    built_tracks = _build_tracks(release, resolved_artist)
+    built_tracks = _build_tracks(
+        release, resolved_artist, caller_tracks=caller_tracks,
+    )
     foreign_album_id = (
         release_group.get("id") or _valid_mbid(release_group_mbid) or ""
     )
@@ -297,7 +411,9 @@ def _album_from_release(release, *, album_id, release_group_mbid="",
         "tracks": built_tracks,
         "statistics": {
             "trackCount": len(built_tracks),
-            "trackFileCount": 0,
+            "trackFileCount": sum(
+                1 for t in built_tracks if t.get("hasFile")
+            ),
         },
         "images": images,
     }
@@ -365,7 +481,7 @@ def _synthesize_album(*, album_id, release_mbid="", release_group_mbid="",
             "duration": _int_or_zero(duration),
             "foreignTrackId": str(raw.get("foreignTrackId") or ""),
             "foreignRecordingId": str(raw.get("foreignRecordingId") or ""),
-            "hasFile": False,
+            "hasFile": _track_has_file(raw),
         }
         track_artist = str(
             raw.get("trackArtist") or raw.get("artist") or ""
@@ -392,7 +508,10 @@ def _synthesize_album(*, album_id, release_mbid="", release_group_mbid="",
             "trackCount": len(built),
         }],
         "tracks": built,
-        "statistics": {"trackCount": len(built), "trackFileCount": 0},
+        "statistics": {
+            "trackCount": len(built),
+            "trackFileCount": sum(1 for t in built if t.get("hasFile")),
+        },
         "images": [],
     }
 
@@ -487,6 +606,7 @@ def resolve_album_from_musicbrainz(*, release_mbid=None,
             release_group=release_group,
             artist=artist,
             title=title,
+            caller_tracks=tracks,
         )
         if album.get("tracks"):
             return album
@@ -687,6 +807,39 @@ def direct_create_album():
                 "artist and title"
             )
         }), 400
+
+    # A MusicBrainz outage falls back to a synthesized album with no
+    # releaseDate, which would drop "(<year>)" from the _direct folder
+    # path and force a full re-download. Keep the cached date instead.
+    if not album.get("releaseDate"):
+        try:
+            cached_before = models.get_cached_album(album["id"])
+        except Exception:
+            logger.debug("Direct album lookup failed", exc_info=True)
+            cached_before = None
+        cached_date = (
+            cached_before.get("release_date") if cached_before else None
+        )
+        if isinstance(cached_date, str) and cached_date.strip():
+            album["releaseDate"] = cached_date.strip()
+
+    if album.get("tracks") and all(
+        t.get("hasFile") for t in album["tracks"]
+    ):
+        return jsonify({"error": "All tracks already have files"}), 400
+
+    # An active job is already working from the cached album row; a repeat
+    # request must not overwrite it (raw_json) underneath that job.
+    active_job_id = download_client.active_job_id_for_album(album["id"])
+    if active_job_id:
+        active_job = download_client.get_job(active_job_id) or {}
+        return jsonify({
+            "job_id": active_job_id,
+            "album_id": album["id"],
+            "name": active_job.get("name", ""),
+            "status": active_job.get("status", "queued"),
+            "track_count": len(album.get("tracks", [])),
+        }), 202
 
     models.upsert_missing_album(album, run_id=0)
     cached = None
