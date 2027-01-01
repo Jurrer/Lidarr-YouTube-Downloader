@@ -222,3 +222,35 @@ def test_partial_album_fetch_failure_keeps_cache(monkeypatch):
     state = models.get_sync_state()
     assert state["status"] == "error"
     assert "timed out" in state["last_error"]
+
+
+def test_direct_mode_without_lidarr_url_skips_sync(monkeypatch, caplog):
+    calls = []
+    monkeypatch.setattr(
+        lidarr_sync, "load_config",
+        lambda: {"direct_mode_enabled": True, "lidarr_url": ""},
+    )
+    monkeypatch.setattr(
+        lidarr_sync, "lidarr_request",
+        lambda *a, **k: calls.append(a),
+    )
+    with caplog.at_level("WARNING", logger="lidarr_sync"):
+        assert lidarr_sync.trigger_sync() is False
+        lidarr_sync._run_sync()
+    assert calls == []
+    assert caplog.records == []
+
+
+def test_direct_mode_with_lidarr_url_still_syncs(monkeypatch):
+    monkeypatch.setattr(
+        lidarr_sync, "load_config",
+        lambda: {
+            "direct_mode_enabled": True,
+            "lidarr_url": "http://lidarr:8686",
+        },
+    )
+    fake, calls = _fake_lidarr({1: [_album(1)]})
+    monkeypatch.setattr(lidarr_sync, "lidarr_request", fake)
+    lidarr_sync._run_sync()
+    assert calls == [1]
+    assert _cached_ids() == {1}

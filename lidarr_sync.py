@@ -100,7 +100,18 @@ def _sync_partial_albums(run_id):
     return len(partial), ""
 
 
+def _skip_direct_without_lidarr(config=None):
+    """True when running in Lidarr-free direct mode (nothing to sync)."""
+    cfg = load_config() if config is None else config
+    return bool(cfg.get("direct_mode_enabled")) and not (
+        (cfg.get("lidarr_url") or "").strip()
+    )
+
+
 def _run_sync():
+    if _skip_direct_without_lidarr():
+        logger.debug("Skipping Lidarr sync: direct mode active without LIDARR_URL")
+        return
     db.init_db()
     run_id = models.bump_sync_run_id()
     models.update_sync_state(
@@ -219,6 +230,9 @@ def _run_sync():
 
 def trigger_sync():
     """Start a sync in a background thread; returns False if one is already running."""
+    if _skip_direct_without_lidarr():
+        logger.debug("Skipping Lidarr sync trigger: direct mode active without LIDARR_URL")
+        return False
     if not _sync_lock.acquire(blocking=False):
         return False
 
@@ -273,6 +287,9 @@ def sync_loop():
     while True:
         try:
             config = load_config()
+            if _skip_direct_without_lidarr(config):
+                time.sleep(LOOP_TICK_SECONDS)
+                continue
             interval_minutes = int(
                 config.get("lidarr_sync_interval", DEFAULT_INTERVAL_MINUTES)
             )
